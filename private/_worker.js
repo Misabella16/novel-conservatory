@@ -751,7 +751,8 @@ async function routes(request,env,ctx,email,role){
         }
        }
       }
-      // Private NU imports are never copied into public catalogue metadata.
+      // Private NU imports reach public metadata only through the owner-only
+      // publicNuDetailsSync action, never automatically.
       // Combine separately sourced tags and genres without replacing edits.
       const nuRows=await env.DB.prepare("SELECT key,value FROM site_settings WHERE key LIKE 'private-nu-page:%' LIMIT 5000").all();
       const editMap=new Map(edits.map(x=>[Number(x.id),x]));
@@ -872,6 +873,7 @@ async function routes(request,env,ctx,email,role){
         if(role!=='owner'||!strictOrigin(request))return respond({error:'Owner access required'},403);
         if(!env.COMMUNITY_DB||!env.DB)return respond({error:'Both databases are required'},503);
         const body=await getJson(request);
+        if(body.source==='nu')return publicNuDetailsSync(request,env,email,body);
         const start=Number(body.cursor||0),limit=Number(body.limit||15);
         if(!Number.isSafeInteger(start)||start<0||start>962||
            !Number.isSafeInteger(limit)||limit<1||limit>20)
@@ -1202,6 +1204,80 @@ function publicEditorialFields(patch){
   }else if(typeof value==='string')result[key]=textField(value,key==='synopsis'?2000:240);
  }
  return result;
+}
+// Owner-requested publication of Novel Updates details for the original 962 novels.
+// Copies only the text fields below. Covers, EPUB data, notes and member data are
+// never read into the public record. Existing public or editor-reviewed values win,
+// and publicNuAdded records exactly what was added so it can be withdrawn.
+const PUBLIC_NU_STATUS=['nuTranslationSourceStatus','nuOriginalSourceStatus','nuChapterSourceText'];
+function publicNuMerge(base,edit,imported,previous){
+ const before={...previous},prior=before.publicNuAdded&&typeof before.publicNuAdded==='object'&&!Array.isArray(before.publicNuAdded)?before.publicNuAdded:{};
+ // Start from the record as it was before any earlier Novel Updates publication.
+ const clean=publicNuWithdraw(before);
+ const next={...clean},added={};
+ const put=(key,value)=>{added[key]=Object.prototype.hasOwnProperty.call(clean,key)?{had:clean[key]}:{};next[key]=value;};
+ const has=key=>[clean[key],edit[key],base[key]].find(v=>Array.isArray(v)?v.length:String(v??'').trim());
+ const reviewed=!!(clean.metadataReview||base.metadataReview);
+ // Editor-reviewed novels keep their own summary, genres and tags unchanged.
+ if(!reviewed)for(const [key,max] of [['synopsis',6000],['author',240],['originalTitle',240]]){
+  const value=textField(has(key)||imported[key],max);
+  if(value&&value!==String(clean[key]||base[key]||''))put(key,value);
+ }
+ if(!reviewed)for(const key of ['tags','genres']){
+  const start=has(key)||[],merged=mergeEpubTags(start,mergeEpubTags(edit[key],imported[key]));
+  if(merged.length>(clean[key]||base[key]||[]).length)put(key,merged);
+ }
+ for(const key of PUBLIC_NU_STATUS){const value=textField(imported[key],120);if(value)put(key,value);}
+ if(!Object.keys(added).length)return {next:clean,fields:[]};
+ if(!reviewed)put('metadataOrigin','nu');
+ next.publicNuAdded=added;
+ return {next,fields:Object.keys(added),refreshed:Object.keys(prior).length>0};
+}
+function publicNuWithdraw(record){
+ const next={...record},added=next.publicNuAdded;delete next.publicNuAdded;
+ if(added&&typeof added==='object'&&!Array.isArray(added))for(const [key,old] of Object.entries(added)){
+  if(old&&Object.prototype.hasOwnProperty.call(old,'had'))next[key]=old.had;else delete next[key];
+ }
+ return next;
+}
+async function publicNuDetailsSync(request,env,email,body){
+ const start=Number(body.cursor||0),limit=Number(body.limit||20),withdraw=body.withdraw===true;
+ if(!Number.isSafeInteger(start)||start<0||start>962||!Number.isSafeInteger(limit)||limit<1||limit>20)
+  return respond({error:'Invalid safe sync range'},400);
+ if(body.apply===true&&body.confirmation!==(withdraw?'WITHDRAW NU DETAILS':'PUBLISH NU DETAILS'))
+  return respond({error:'Explicit public metadata confirmation required'},403);
+ const end=Math.min(962,start+limit),ids=[];for(let id=start+1;id<=end;id++)ids.push(id);
+ if(!ids.length)return respond({results:[],nextCursor:962,hasMore:false});
+ const marks=ids.map(()=>'?').join(',');
+ const [asset,edits,imports,shared]=await Promise.all([
+  env.ASSETS.fetch(new Request(new URL('/admin/catalogue.json',request.url))),
+  env.DB.prepare(`SELECT id,patch FROM novel_edits WHERE id IN (${marks})`).bind(...ids).all(),
+  env.DB.prepare(`SELECT key,value FROM site_settings WHERE key IN (${marks})`).bind(...ids.map(privateNuPageKey)).all(),
+  env.COMMUNITY_DB.prepare(`SELECT novel_id,patch_json FROM published_catalogue_overrides WHERE novel_id IN (${marks})`).bind(...ids).all()
+ ]);
+ if(!asset.ok)return respond({error:'Catalogue unavailable'},503);
+ const catalogue=await asset.json(),books=new Map((Array.isArray(catalogue)?catalogue:catalogue.books||[]).map(b=>[Number(b.id),b]));
+ const edited=new Map((edits.results||[]).map(r=>[Number(r.id),r.patch])),nu=new Map((imports.results||[]).map(r=>[Number(String(r.key).split(':')[1]),r.value]));
+ const live=new Map((shared.results||[]).map(r=>[Number(r.novel_id),r.patch_json])),results=[];
+ for(const id of ids){
+  if(!withdraw&&!nu.has(id))continue;
+  if(withdraw&&!live.has(id))continue;
+  let previous,edit,imported;
+  try{previous=JSON.parse(live.get(id)||'{}');edit=publicEditorialFields(JSON.parse(edited.get(id)||'{}'));imported=JSON.parse(nu.get(id)||'{}');}
+  catch{results.push({id,status:'review',fields:[]});continue}
+  if(withdraw&&!previous.publicNuAdded)continue;
+  const plan=withdraw?{next:publicNuWithdraw(previous),fields:Object.keys(previous.publicNuAdded)}:publicNuMerge(books.get(id)||{},edit,imported,previous);
+  const after=JSON.stringify(plan.next),old=live.get(id);
+  if(!plan.fields.length||after===old){results.push({id,status:'current',fields:[]});continue}
+  if(body.apply!==true){results.push({id,status:'ready',fields:plan.fields});continue}
+  try{
+   const write=old!==undefined?await env.COMMUNITY_DB.prepare('UPDATE published_catalogue_overrides SET patch_json=?,updated_at=CURRENT_TIMESTAMP WHERE novel_id=? AND patch_json=?').bind(after,id,old).run():
+    await env.COMMUNITY_DB.prepare("INSERT INTO published_catalogue_overrides(novel_id,patch_json,source_entry_id,published_by) VALUES (?,?,'nu-details-sync',?) ON CONFLICT DO NOTHING").bind(id,after,email).run();
+   results.push({id,status:(write.meta?.changes||0)===1?(withdraw?'withdrawn':'published'):'retry',fields:plan.fields});
+  }catch{results.push({id,status:'failed',fields:plan.fields})}
+ }
+ if(body.apply===true)await audit(env,email,withdraw?'public.nu.withdraw':'public.nu.publish',(start+1)+'-'+end,results.filter(x=>['published','withdrawn'].includes(x.status)).length+' novels');
+ return respond({results,readOnly:body.apply!==true,nextCursor:end,hasMore:end<962});
 }
 async function syncPublicEditorialPatch(env,id,patch,actor){
  const fields=publicEditorialFields(patch);
