@@ -48,6 +48,17 @@ small,.muted{color:#657568}a{color:#23593c} .grid{display:grid;grid-template-col
 <button type="button" id="sync-apply" disabled>Publish previewed safe metadata</button>
 </div>
 <p id="sync-report" role="status" class="muted">No batch reviewed yet.</p>
+</section>
+<section class="panel" id="nu-details-sync" hidden>
+<h2>Publish Novel Updates details to public</h2>
+<p>Copies summaries, genres, tags, chapter counts and publication status for the original 962 novels. They are credited to Novel Updates, not shown as editor-reviewed. <strong>Covers, EPUBs, notes and member data never transfer.</strong> Editor-reviewed novels keep their own summary, genres and tags.</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px">
+<button type="button" id="nu-sync-preview">Preview all, no changes</button>
+<button type="button" id="nu-sync-apply" disabled>Publish these details</button>
+<button type="button" id="nu-sync-withdraw">Take them back off the public site</button>
+</div>
+<p><label><input type="checkbox" id="nu-sync-ok" style="width:auto"> I want these details, including adult labels, to change on the public site</label></p>
+<p id="nu-sync-report" role="status" class="muted">Nothing previewed yet.</p>
 </section><p><small>Website created by Momo</small></p>
 <script>
 'use strict';
@@ -58,8 +69,30 @@ const status=s=>$('status').textContent=s;
 function preview(key){const img=$('banner-preview');if(key){img.src='/api/admin/public-banner-preview?key='+encodeURIComponent(key);img.style.display='block';}else{img.removeAttribute('src');img.style.display='none';}}
 (async()=>{try{const me=await fetch('/api/me',{cache:'no-store'});if(!me.ok)throw Error('Log in to the private Conservatory.');const m=await me.json();if(m.role!=='owner')throw Error('Only the owner can edit the public site.');
 const r=await fetch('/api/admin/site-config',{cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'Could not read public settings');current=j.public||{};for(const k of keys)$(k).value=current[k]??'';pendingBannerKey=current.publicBannerKey||'';if(pendingBannerKey){const p=await fetch('/api/admin/public-banner-preview?key='+encodeURIComponent(pendingBannerKey));if(p.ok){$('banner-preview').src=p.url;$('banner-preview').style.display='block';}}
-$('form').hidden=false;$('safe-metadata-sync').hidden=false;status('Ready. Public-safe editorial changes can sync without exposing private books or EPUBs.');}catch(e){status(e.message)}})();
+$('form').hidden=false;$('safe-metadata-sync').hidden=false;$('nu-details-sync').hidden=false;status('Ready. Public-safe editorial changes can sync without exposing private books or EPUBs.');}catch(e){status(e.message)}})();
 let syncPreview=null;
+async function runNuSync(options,label){
+ const buttons=['nu-sync-preview','nu-sync-apply','nu-sync-withdraw'].map($);buttons.forEach(b=>b.disabled=true);
+ const totals={},fields={},attention=[];let cursor=0,failed='';
+ try{
+  for(let more=true;more;){
+   const r=await fetch('/api/admin/public-metadata-sync',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({source:'nu',cursor,limit:20,...options})});
+   const j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');
+   for(const x of j.results||[]){totals[x.status]=(totals[x.status]||0)+1;
+    if(['ready','published','withdrawn'].includes(x.status))for(const f of x.fields)fields[f]=(fields[f]||0)+1;
+    if(['failed','retry','review'].includes(x.status))attention.push('#'+x.id);}
+   more=j.hasMore&&j.nextCursor>cursor;cursor=j.nextCursor;
+   $('nu-sync-report').textContent=label+': checked '+cursor+' of 962…';
+  }
+ }catch(e){failed=' Stopped after #'+cursor+': '+e.message+'. Preview again before retrying.'}
+ $('nu-sync-report').textContent=(failed?'':'Done. ')+(Object.entries(totals).map(([k,v])=>k+' '+v).join(', ')||'Nothing to change')+
+  (Object.keys(fields).length?' ('+Object.entries(fields).map(([k,v])=>k+' '+v).join(', ')+')':'')+'.'+(attention.length?' Needs a look: '+attention.join(', ')+'.':'')+failed;
+ $('nu-sync-preview').disabled=false;$('nu-sync-withdraw').disabled=false;$('nu-sync-ok').checked=false;
+ return !failed&&!!totals.ready;
+}
+$('nu-sync-preview').addEventListener('click',async()=>{const ready=await runNuSync({apply:false},'Preview');$('nu-sync-apply').disabled=!ready;});
+$('nu-sync-apply').addEventListener('click',()=>{if(!$('nu-sync-ok').checked){$('nu-sync-report').textContent='Tick the box first.';return}runNuSync({apply:true,confirmation:'PUBLISH NU DETAILS'},'Publishing');});
+$('nu-sync-withdraw').addEventListener('click',()=>{if(!$('nu-sync-ok').checked){$('nu-sync-report').textContent='Tick the box first.';return}runNuSync({withdraw:true,apply:true,confirmation:'WITHDRAW NU DETAILS'},'Withdrawing');});
 $('sync-preview').addEventListener('click',async()=>{
  const cursor=Number($('sync-cursor').value),limit=Number($('sync-limit').value);
  $('sync-apply').disabled=true;syncPreview=null;

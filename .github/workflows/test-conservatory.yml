@@ -35,6 +35,8 @@ jobs:
           node --check public/reader-tools/reader-tools.js
           node --check tests/check_public_reader_contributions.js
           node tests/check_public_reader_contributions.js
+      - name: Verify owner-only publication of Novel Updates details
+        run: node tests/check_public_nu_details_sync.js
       - name: Verify public-only D1 caching and privacy safeguards
         run: node tests/check_public_d1_cache.cjs
       - name: Verify personal archiving and EPUB metadata auto-enrichment
